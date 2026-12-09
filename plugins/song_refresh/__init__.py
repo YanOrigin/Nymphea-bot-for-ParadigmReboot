@@ -1,19 +1,26 @@
-"""song_refresh：曲库每日自动更新
+"""song_refresh：曲库自动更新
 
 游戏版本更新出新歌/改定数后，自动从 PRP 聚合 API 拉取并重写 data/paradigm_songs.json，
 查歌 / 今日运势 / 别名系统无需重启即用上新数据。
+
 设计要点：
-- 每日 HH:MM 定时 + 可选启动即刷（SONG_REFRESH_ON_START）
+- 每小时检查一次曲库文件年龄，超过 max_age_hours（默认 24h）就刷新。
+  为什么不用"每天 04:00 定时"：本机是 S0 现代待机，凌晨多半在睡眠，
+  asyncio.sleep 的定时器在休眠期间不推进，定时永远等不到 —— 这正是历史上
+  曲库 47 天没更新的真正原因（2026-10 到 2026-12）。
+  改成"惰性过期检查"后，只要机器醒着，最迟一小时就会补刷。
+- 启动时若曲库已过期，延迟 30s 先刷一次（避开开机网络未就绪）
 - 聚合逻辑与既有曲库快照一致：API 扁平难度行 → 按 song_id 聚合 → 消费格式
 - 内容无变化不重写文件（保留 mtime，也方便人工核对 diff）
 - 原子写入（临时文件 + os.replace），杜绝写一半被读坏
-- 曲绘不做预下载：查歌/运势本来就是按需下载缓存，新歌首次被抽到时自然落盘
+- 曲绘不在这里预下载：查歌/运势按需下载即可；要批量补图用 parafix 工具
 """
 import asyncio
 import json
 import os
+import time
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import nonebot
@@ -21,10 +28,20 @@ from nonebot.log import logger
 
 from .config import config
 
-ROOT = Path.cwd()
-SONGS_FILE = ROOT / config.songs_file
+# 路径锚定到项目根（plugins/song_refresh/__init__.py → 上三级）
+# 不用 Path.cwd()：在 pythonw + 计划任务场景下 cwd 不一定是项目根
+_BOT_ROOT = Path(__file__).resolve().parent.parent.parent
+SONGS_FILE = _BOT_ROOT / config.songs_file
 
 DIFF_ORDER = {"detected": 0, "invaded": 1, "massive": 2, "reboot": 3}
+
+
+def _songs_age_hours() -> float:
+    """曲库文件距今多少小时；文件不存在返回一个很大的数"""
+    try:
+        return (time.time() - SONGS_FILE.stat().st_mtime) / 3600
+    except OSError:
+        return 1e9
 
 
 def _read_current() -> list:
@@ -155,33 +172,44 @@ def refresh_songs() -> dict:
 # ---------- 调度 ----------
 
 
-def _seconds_until(hhmm: str) -> float:
-    h, m = hhmm.split(":")
-    now = datetime.now()
-    target = now.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
-    if target <= now:
-        target += timedelta(days=1)
-    return (target - now).total_seconds()
+async def _do_refresh(tag: str) -> None:
+    """执行一次刷新并记录结果"""
+    try:
+        r = await asyncio.to_thread(refresh_songs)
+    except Exception:
+        logger.exception(f"song_refresh {tag}刷新异常")
+        return
+    if not r.get("ok"):
+        logger.warning(f"song_refresh {tag}: {str(r.get('message', ''))[:200]}")
+    elif r.get("changed"):
+        added = r.get("added") or []
+        extra = ""
+        if added:
+            extra = "，新曲目：" + ("、".join(added[:8]) + ("…" if len(added) > 8 else ""))
+        logger.info(f"song_refresh 曲库已更新（{tag}）: {r['message']}{extra}")
+    else:
+        logger.debug(f"song_refresh {tag}: {r['message']}")
 
 
-async def _daily_loop():
-    logger.info(f"song_refresh 每日刷新已启动，时刻 {config.refresh_time}")
+async def _stale_check_loop():
+    """每小时检查曲库是否过期，过期才刷。
+
+    不用固定时刻定时：本机 S0 待机，凌晨定时器常被休眠吞掉，
+    历史上因此 47 天没更新过曲库。惰性过期检查只要机器醒着就会补上。
+    """
+    interval_h = max(1, config.check_interval_hours)
+    logger.info(
+        f"song_refresh 已启动：每 {interval_h} 小时检查一次，"
+        f"曲库超过 {config.max_age_hours} 小时未更新则自动刷新"
+    )
     while True:
-        delay = _seconds_until(config.refresh_time)
-        logger.debug(f"song_refresh 下次刷新在 {delay/3600:.1f} 小时后")
-        await asyncio.sleep(delay)
-        try:
-            r = await asyncio.to_thread(refresh_songs)
-            if not r.get("ok"):
-                logger.warning(f"song_refresh: {r.get('message', '')[:200]}")
-            elif r.get("changed"):
-                added = r.get("added") or []
-                extra = f"，新曲目：{('、'.join(added[:8]) + ('…' if len(added) > 8 else ''))}" if added else ""
-                logger.info(f"song_refresh 曲库已更新: {r['message']}{extra}")
-            else:
-                logger.debug(f"song_refresh: {r['message']}")
-        except Exception:
-            logger.exception("song_refresh 刷新异常")
+        await asyncio.sleep(interval_h * 3600)
+        age = _songs_age_hours()
+        if age > config.max_age_hours:
+            logger.info(f"song_refresh 曲库已 {age:.1f} 小时未更新，开始刷新")
+            await _do_refresh("定时")
+        else:
+            logger.debug(f"song_refresh 曲库 {age:.1f} 小时，仍新鲜，跳过")
 
 
 driver = nonebot.get_driver()
@@ -191,21 +219,18 @@ driver = nonebot.get_driver()
 async def _start_daily_refresh():
     if config.refresh_on_start:
         asyncio.create_task(_startup_refresh())
-    if config.refresh_time:
-        asyncio.create_task(_daily_loop())
+    if config.check_interval_hours > 0:
+        asyncio.create_task(_stale_check_loop())
     else:
-        logger.info("song_refresh 定时刷新未启用（SONG_REFRESH_TIME 为空）")
+        logger.info("song_refresh 自动检查未启用（SONG_REFRESH_CHECK_INTERVAL_HOURS=0）")
 
 
 async def _startup_refresh():
-    await asyncio.sleep(10)  # 启动缓冲，避开开机网络未就绪
-    try:
-        r = await asyncio.to_thread(refresh_songs)
-        if r.get("ok") and r.get("changed"):
-            logger.info(f"song_refresh 启动刷新: {r['message']}")
-        elif r.get("ok"):
-            logger.debug(f"song_refresh 启动刷新: {r['message']}")
-        else:
-            logger.warning(f"song_refresh 启动刷新失败: {r.get('message', '')[:200]}")
-    except Exception:
-        logger.exception("song_refresh 启动刷新异常")
+    """启动刷新：只在曲库确实过期时才拉，避免每次重启都打 API"""
+    await asyncio.sleep(30)  # 启动缓冲，避开开机网络未就绪
+    age = _songs_age_hours()
+    if age <= config.max_age_hours:
+        logger.debug(f"song_refresh 启动时曲库 {age:.1f} 小时，新鲜，跳过")
+        return
+    logger.info(f"song_refresh 启动时曲库已 {age:.1f} 小时，刷新一次")
+    await _do_refresh("启动")
