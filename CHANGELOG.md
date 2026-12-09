@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026-12-09 · 4 周年版本（游戏 4.13.0）适配
+- 曲库自动更新重写：固定时刻定时改为「惰性过期检查」
+  （原因：本机 S0 现代待机，凌晨定时器被休眠吞掉，曾导致曲库 47 天未更新）
+- 曲库路径锚定到项目根，不再依赖 cwd（pythonw + 计划任务场景下 cwd 不稳定）
+- 新增配置 SONG_REFRESH_CHECK_INTERVAL_HOURS / SONG_REFRESH_MAX_AGE_HOURS
+- 新增 qr_login_helper.py：被风控掉线后手动取登录二维码的小工具
+- 新增版本更新体检工具 parafix（独立分发，不在本仓库）
+
 ## 2026-10-24 · 阶段三
 - 查分引擎拆分至私有库 ParadigmReboot-Tracker（core_loader 动态加载，缺失时优雅降级）
 - /更新成绩 成功后自动传分 PRP（幂等覆盖）
