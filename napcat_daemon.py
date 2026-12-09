@@ -7,6 +7,7 @@
 # 连续 3 次异常就重启 NapCat（解决系统睡眠唤醒后 NapCat 僵死、永不重连的问题）。
 # 之所以放在这里而不是独立任务：本机 UAC 未提权，无法注册新的计划任务；
 # 而本守护本来就随 NapCatDaemon 任务开机自启，挂在这里同样能长期常驻。
+import os
 import subprocess
 import threading
 import time
@@ -15,16 +16,27 @@ from pathlib import Path
 
 NAPCAT_DIR = Path(r"D:\Developed\NapCat\NapCat.52230.Shell")
 EXE = NAPCAT_DIR / "NapCatWinBootMain.exe"
-QQ_ACCOUNT = ""  # 你的 QQ 号（NapCat 快速登录用）
+QQ_ACCOUNT = ""  # 你的 bot QQ 号（NapCat 快速登录 / 扫码提示用）
 LOG = NAPCAT_DIR / "daemon.log"
 CREATE_NO_WINDOW = 0x08000000
 
 # ---- 看门狗参数 ----
 BOT_PORT = 7999
 CHECK_INTERVAL = 60      # 检查间隔（秒）
-FAIL_THRESHOLD = 3       # 连续几次异常才动手
+FAIL_THRESHOLD = 5       # 连续几次异常才动手（5 × 60s = 5 分钟，给足重连时间）
 WAKE_GRACE = 180         # 检测到刚睡醒 / 刚重启时的额外宽限
 SLEEP_DRIFT = 90         # 墙钟间隔超过 检查间隔+此值 → 认为经历了睡眠
+MAX_AUTO_RESTARTS = 3    # 连续自动重启上限；超过则熔断，停止杀进程
+GIVE_UP_COOLDOWN = 3600  # 熔断冷却（秒）；期间只观察不干预
+
+# ⚠️ 自动重启默认【关闭】：置 1 才允许看门狗杀进程重启 NapCat。
+#
+# 关闭原因（2026-11-21 事故）：NapCat 的 QQ 客户端与用户个人 QQ 是同一个
+# 可执行文件（都在 NapCat 目录下）。当用户登录的不是 bot 账号时，NapCat
+# 连不上 bot → 看门狗误判为"进程僵死"→ 杀掉 QQ → 用户 QQ 莫名关闭。
+# 现在默认只告警不干预；确实需要睡眠唤醒后自动修复时，设环境变量
+# NAPCAT_WATCHDOG_RESTART=1 开启（并确保不与该 QQ 客户端的日常使用冲突）。
+AUTO_RESTART_ENABLED = os.getenv("NAPCAT_WATCHDOG_RESTART", "0").strip() in ("1", "true", "yes", "on")
 
 _proc: subprocess.Popen | None = None
 _proc_lock = threading.Lock()
@@ -94,25 +106,34 @@ def _napcat_connected(port: int = BOT_PORT) -> bool:
 
 # ---------- 重启 NapCat ----------
 
-def _kill_qq_tree() -> None:
-    """杀掉 QQ / NapCatWinBootMain，否则新实例会因单例检测直接退出"""
+def _kill_napcat_owned() -> None:
+    """只杀掉【属于 NapCat 目录的】QQ / NapCatWinBootMain 进程。
+
+    ⚠️ 历史教训：早期版本用 `Get-Process QQ | Stop-Process` 按进程名杀，
+    会把用户正在使用的个人 QQ 一起杀掉（表现为"QQ 用着用着自动关闭"）。
+    这里改为按 ExecutablePath 精确匹配，只动 D:\\Developed\\NapCat 下的进程。
+    """
+    napcat_dir = str(NAPCAT_DIR).replace("'", "''")
     ps = (
         "$ErrorActionPreference='SilentlyContinue';"
-        "Get-Process NapCatWinBootMain,QQ -ErrorAction SilentlyContinue | Stop-Process -Force;"
+        f"$root='{napcat_dir}';"
+        "Get-CimInstance Win32_Process -Filter \"Name='QQ.exe' OR Name='NapCatWinBootMain.exe'\" |"
+        "  Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, 'OrdinalIgnoreCase') } |"
+        "  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue };"
         "Start-Sleep -Seconds 3"
     )
     try:
         subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
                        capture_output=True, timeout=60, creationflags=CREATE_NO_WINDOW)
     except Exception as e:
-        log(f"kill_qq_tree 失败: {e!r}")
+        log(f"kill_napcat_owned 失败: {e!r}")
 
 
 def _restart_napcat(reason: str) -> None:
     global _proc
     log(f"看门狗触发重启 NapCat —— {reason}")
     with _proc_lock:
-        _kill_qq_tree()
+        _kill_napcat_owned()
         try:
             if _proc is not None and _proc.poll() is None:
                 _proc.terminate()
@@ -128,11 +149,14 @@ def _restart_napcat(reason: str) -> None:
 # ---------- 看门狗线程 ----------
 
 def _watchdog_loop() -> None:
-    log("看门狗已启动（检查 NapCat ↔ bot 连接）")
+    log(f"看门狗已启动（检查 NapCat ↔ bot 连接；自动重启={'开启' if AUTO_RESTART_ENABLED else '关闭（仅告警）'}）")
     conn_fail = 0
     listen_fail = 0
     last_wall = time.time()
     grace_until = 0.0
+    auto_restarts = 0        # 连续自动重启次数（熔断计数）
+    gave_up = False          # 熔断标记：True 时只观察，直到连接恢复才解除
+    warned_once = False      # 默认模式下只告警一次，避免刷屏
     time.sleep(CHECK_INTERVAL)   # 启动宽限，避免与主循环抢启动
 
     while True:
@@ -154,6 +178,16 @@ def _watchdog_loop() -> None:
             grace_until = 0.0
             listen_fail = conn_fail = 0
 
+        # 熔断中：只观察，不再杀进程；直到连接恢复才解除（不按时间自动解除，
+        # 否则持续性故障会变成"每小时杀一次 QQ"的慢性伤害）
+        if gave_up:
+            if _bot_listening() and _napcat_connected():
+                gave_up = False
+                auto_restarts = 0
+                log("NapCat 连接已恢复，熔断解除")
+            time.sleep(CHECK_INTERVAL)
+            continue
+
         if not _bot_listening():
             listen_fail += 1
             conn_fail = 0
@@ -169,13 +203,40 @@ def _watchdog_loop() -> None:
                 conn_fail += 1
                 log(f"NapCat 未连接（{conn_fail}/{FAIL_THRESHOLD}）")
                 if conn_fail >= FAIL_THRESHOLD:
-                    _restart_napcat(f"连续 {conn_fail} 次未连接")
                     conn_fail = 0
-                    grace_until = time.time() + WAKE_GRACE
+                    if not AUTO_RESTART_ENABLED:
+                        # 默认行为：只告警，绝不杀进程（避免误杀用户正在用的 QQ）
+                        if not warned_once:
+                            log(
+                                "⚠️ NapCat 长时间未连接 bot（不自动重启，仅告警）。"
+                                "请检查：① QQ 是否登录的是 bot 账号 你的botQQ号；"
+                                "② NapCat 控制台是否报错；③ 7999 端口是否被占用。"
+                                "如需自动修复，设环境变量 NAPCAT_WATCHDOG_RESTART=1 后重启本任务。"
+                            )
+                            warned_once = True
+                        gave_up = True
+                    else:
+                        auto_restarts += 1
+                        if auto_restarts > MAX_AUTO_RESTARTS:
+                            # 熔断：反复重启都连不上，说明不是"进程僵死"能解决的
+                            # 继续杀只会伤害正在使用 QQ 的用户 → 停止动手，只告警
+                            gave_up = True
+                            log(
+                                f"⚠️ 已连续自动重启 {auto_restarts - 1} 次仍无法连接，"
+                                f"熔断（不再杀进程，直到连接恢复）。"
+                                f"请检查：QQ 是否已登录、NapCat 是否报错、7999 端口是否被占用。"
+                            )
+                        else:
+                            _restart_napcat(
+                                f"连续 {FAIL_THRESHOLD} 次未连接（第 {auto_restarts}/{MAX_AUTO_RESTARTS} 次自动重启）"
+                            )
+                            grace_until = time.time() + WAKE_GRACE
             else:
-                if conn_fail:
-                    log("NapCat 连接已恢复")
+                if conn_fail or auto_restarts or warned_once:
+                    log("NapCat 连接已恢复，计数与告警状态清零")
                 conn_fail = 0
+                auto_restarts = 0
+                warned_once = False
 
         time.sleep(CHECK_INTERVAL)
 
@@ -185,8 +246,31 @@ def main() -> None:
     log("napcat daemon start")
     threading.Thread(target=_watchdog_loop, daemon=True, name="conn-watchdog").start()
 
+    fast_exits = 0        # 连续"启动后很快退出"的次数（用于退避）
+    launches_this_hour = 0
+    hour_window = time.time()
+
     while True:
+        now = time.time()
+        # 每小时拉起重置窗口
+        if now - hour_window >= 3600:
+            hour_window, launches_this_hour = now, 0
+
+        # 硬上限：一小时内启动超过 8 次 → 视为持续性故障，停止拉起
+        # 原因：频繁拉起 QQ = 频繁登录尝试，会触发腾讯风控（2026-11-19~21 事故教训：
+        #       看门狗无上限重启，单日拉起 140 次，直接导致 bot 号被风控）
+        if launches_this_hour >= 8:
+            log(
+                f"⚠️ 本小时已拉起 NapCat {launches_this_hour} 次（上限 8），"
+                f"停止自动拉起 10 分钟，避免触发风控。请手动排查。"
+            )
+            time.sleep(600)
+            hour_window = time.time() - 3600 + 1   # 下轮立即重置窗口
+            continue
+
         log(f"launching {EXE.name} {QQ_ACCOUNT}")
+        started = time.time()
+        launches_this_hour += 1
         try:
             with _proc_lock:
                 _proc = subprocess.Popen(
@@ -196,10 +280,19 @@ def main() -> None:
                 )
             proc = _proc
             rc = proc.wait()          # 阻塞直到 NapCat 退出（或被看门狗 terminate）
-            log(f"NapCatWinBootMain exited with code {rc}")
+            lived = time.time() - started
+            log(f"NapCatWinBootMain exited with code {rc}（存活 {lived:.0f}s）")
+            # 存活不足 5 分钟 → 视为异常崩溃，累加退避
+            fast_exits = fast_exits + 1 if lived < 300 else 0
         except Exception as e:
             log(f"launch error: {e!r}")
-        time.sleep(15)
+            fast_exits += 1
+
+        # 指数退避：15s → 30s → 60s → 120s → 300s（封顶）
+        delay = min(15 * (2 ** min(fast_exits, 5)), 300) if fast_exits else 15
+        if fast_exits:
+            log(f"连续异常退出 {fast_exits} 次，退避 {delay}s 后再拉起")
+        time.sleep(delay)
 
 
 if __name__ == "__main__":
